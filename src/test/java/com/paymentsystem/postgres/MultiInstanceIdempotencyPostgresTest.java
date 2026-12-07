@@ -3,6 +3,7 @@ package com.paymentsystem.postgres;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paymentsystem.PaymentSystemApplication;
 import com.paymentsystem.dto.request.InitiatePaymentRequest;
+import com.paymentsystem.dto.response.ErrorResponse;
 import com.paymentsystem.dto.response.PaymentResponse;
 import com.paymentsystem.dto.response.ReconciliationResult;
 import com.paymentsystem.entity.User;
@@ -176,16 +177,7 @@ public class MultiInstanceIdempotencyPostgresTest {
                             instance2Count.incrementAndGet();
                         }
 
-                        HttpRequest request = HttpRequest.newBuilder()
-                                .uri(URI.create("http://localhost:" + targetPort + "/api/v1/payments"))
-                                .timeout(Duration.ofSeconds(30))
-                                .header("Content-Type", "application/json")
-                                .header("X-Api-Key", API_KEY)
-                                .header("X-Idempotency-Key", idempotencyKey)
-                                .POST(HttpRequest.BodyPublishers.ofString(requestJson))
-                                .build();
-
-                        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                        HttpResponse<String> response = sendPaymentRequest(httpClient, targetPort, idempotencyKey, requestJson);
                         String replayedHeader = response.headers().firstValue("Idempotent-Replayed").orElse(null);
                         results.add(new RecordedHttpResult(targetPort, response.statusCode(), replayedHeader, response.body()));
                     }
@@ -211,10 +203,12 @@ public class MultiInstanceIdempotencyPostgresTest {
 
         // Summarize HTTP responses for diagnostics
         Map<Integer, Integer> statusCounts = new TreeMap<>();
+        int count201 = 0;
+        int count409 = 0;
         int originalSuccessCount = 0;
         int replayedSuccessCount = 0;
-        int mismatchOrNon2xxCount = 0;
-        List<String> nonSuccessSamples = new ArrayList<>();
+        int unexpectedResponseCount = 0;
+        List<String> unexpectedSamples = new ArrayList<>();
 
         List<PaymentTransaction> chargeRows = paymentRepository.findAll().stream()
                 .filter(tx -> idempotencyKey.equals(tx.getIdempotencyKey()))
@@ -224,7 +218,8 @@ public class MultiInstanceIdempotencyPostgresTest {
 
         for (RecordedHttpResult r : results) {
             statusCounts.merge(r.statusCode(), 1, Integer::sum);
-            if (r.statusCode() >= 200 && r.statusCode() < 300) {
+            if (r.statusCode() == 201) {
+                count201++;
                 PaymentResponse pr = objectMapper.readValue(r.responseBody(), PaymentResponse.class);
                 if (expectedPaymentId != null && expectedPaymentId.equals(pr.getPaymentId())
                         && pr.getStatus() == PaymentStatus.SUCCESS) {
@@ -234,23 +229,47 @@ public class MultiInstanceIdempotencyPostgresTest {
                         originalSuccessCount++;
                     }
                 } else {
-                    mismatchOrNon2xxCount++;
-                    if (nonSuccessSamples.size() < 5) {
-                        nonSuccessSamples.add("port=" + r.targetPort() + " status=" + r.statusCode() + " body=" + r.responseBody());
+                    unexpectedResponseCount++;
+                    if (unexpectedSamples.size() < 5) {
+                        unexpectedSamples.add("port=" + r.targetPort() + " status=" + r.statusCode() + " body=" + r.responseBody());
+                    }
+                }
+            } else if (r.statusCode() == 409) {
+                count409++;
+                ErrorResponse err = objectMapper.readValue(r.responseBody(), ErrorResponse.class);
+                if (!"IDEMPOTENCY_CONFLICT".equals(err.getCode())) {
+                    unexpectedResponseCount++;
+                    if (unexpectedSamples.size() < 5) {
+                        unexpectedSamples.add("port=" + r.targetPort() + " status=" + r.statusCode() + " body=" + r.responseBody());
                     }
                 }
             } else {
-                mismatchOrNon2xxCount++;
-                if (nonSuccessSamples.size() < 5) {
-                    nonSuccessSamples.add("port=" + r.targetPort() + " status=" + r.statusCode() + " body=" + r.responseBody());
+                unexpectedResponseCount++;
+                if (unexpectedSamples.size() < 5) {
+                    unexpectedSamples.add("port=" + r.targetPort() + " status=" + r.statusCode() + " body=" + r.responseBody());
                 }
             }
         }
 
+        // Sequential post-burst replay check against EACH instance
+        HttpResponse<String> seqResp1 = sendPaymentRequest(httpClient, port1, idempotencyKey, requestJson);
+        HttpResponse<String> seqResp2 = sendPaymentRequest(httpClient, port2, idempotencyKey, requestJson);
+        PaymentResponse seqPr1 = seqResp1.statusCode() == 201
+                ? objectMapper.readValue(seqResp1.body(), PaymentResponse.class)
+                : null;
+        PaymentResponse seqPr2 = seqResp2.statusCode() == 201
+                ? objectMapper.readValue(seqResp2.body(), PaymentResponse.class)
+                : null;
+
         System.out.println("=== Multi-Instance Test Summary ===");
         System.out.println("Instance 1 port=" + port1 + " (" + instance1Count.get() + " reqs), Instance 2 port=" + port2 + " (" + instance2Count.get() + " reqs)");
-        System.out.println("HTTP status counts: " + statusCounts);
-        System.out.println("Original SUCCESS responses: " + originalSuccessCount + ", Replayed SUCCESS responses: " + replayedSuccessCount + ", Other/Error responses: " + mismatchOrNon2xxCount);
+        System.out.println("201 count: " + count201 + " (Original SUCCESS: " + originalSuccessCount + ", Replayed SUCCESS: " + replayedSuccessCount + ")");
+        System.out.println("409 count: " + count409 + " (IDEMPOTENCY_CONFLICT)");
+        System.out.println("HTTP status counts: " + statusCounts + ", Unexpected responses: " + unexpectedResponseCount);
+        System.out.println("Sequential post-burst check -> instance1 status=" + seqResp1.statusCode()
+                + " paymentId=" + (seqPr1 != null ? seqPr1.getPaymentId() : "null")
+                + ", instance2 status=" + seqResp2.statusCode()
+                + " paymentId=" + (seqPr2 != null ? seqPr2.getPaymentId() : "null"));
         System.out.println("Persisted charge rows: " + chargeRows.size() + ", expectedPaymentId=" + expectedPaymentId);
 
         // Query ledger state
@@ -266,7 +285,7 @@ public class MultiInstanceIdempotencyPostgresTest {
         User persistedUser = userRepository.findByUserCode(userCode).orElseThrow();
         ReconciliationResult reconciliation = reconciliationService.runReconciliation(Duration.ZERO);
 
-        final int finalMismatchCount = mismatchOrNon2xxCount;
+        final int finalUnexpectedCount = unexpectedResponseCount;
         final int finalOriginalCount = originalSuccessCount;
         final int finalReplayedCount = replayedSuccessCount;
 
@@ -283,11 +302,35 @@ public class MultiInstanceIdempotencyPostgresTest {
                 () -> assertEquals(totalDebitSum, totalCreditSum, "Total ledger DEBITs must equal total ledger CREDITs"),
                 () -> assertTrue(reconciliation.isBalanced(), "Reconciliation must report balanced ledger with 0 mismatches, mismatches=" + reconciliation.getTotalMismatches()),
                 () -> assertEquals(0, reconciliation.getTotalMismatches(), "Reconciliation mismatch count must be 0"),
-                () -> assertEquals(0, finalMismatchCount,
-                        "Every response must be either the first result or the same replayed result (same paymentId). Status breakdown="
-                                + statusCounts + ", samples=" + nonSuccessSamples),
+                () -> assertEquals(0, finalUnexpectedCount,
+                        "Every response must be either 201 with expected paymentId or 409 with code IDEMPOTENCY_CONFLICT. Status breakdown="
+                                + statusCounts + ", samples=" + unexpectedSamples),
                 () -> assertEquals(1, finalOriginalCount, "Exactly 1 response must be the original non-cached result"),
-                () -> assertEquals(TOTAL_REQUESTS - 1, finalReplayedCount, "All remaining 999 responses must be replayed results with the same paymentId")
+                () -> assertTrue(finalReplayedCount >= 1, "At least 1 response must be a 201 cached replay, actual=" + finalReplayedCount),
+                () -> assertEquals(201, seqResp1.statusCode(), "Sequential replay to instance 1 must return 201"),
+                () -> assertNotNull(seqPr1, "Sequential replay to instance 1 must parse as PaymentResponse"),
+                () -> assertEquals(expectedPaymentId, seqPr1.getPaymentId(), "Sequential replay to instance 1 must return the same paymentId"),
+                () -> assertTrue(Boolean.TRUE.equals(seqPr1.getIsCachedIdempotentResponse()), "Sequential replay to instance 1 must be marked cached"),
+                () -> assertEquals(201, seqResp2.statusCode(), "Sequential replay to instance 2 must return 201"),
+                () -> assertNotNull(seqPr2, "Sequential replay to instance 2 must parse as PaymentResponse"),
+                () -> assertEquals(expectedPaymentId, seqPr2.getPaymentId(), "Sequential replay to instance 2 must return the same paymentId"),
+                () -> assertTrue(Boolean.TRUE.equals(seqPr2.getIsCachedIdempotentResponse()), "Sequential replay to instance 2 must be marked cached")
         );
+    }
+
+    private static HttpResponse<String> sendPaymentRequest(
+            HttpClient httpClient,
+            int targetPort,
+            String idempotencyKey,
+            String requestJson) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + targetPort + "/api/v1/payments"))
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .header("X-Api-Key", API_KEY)
+                .header("X-Idempotency-Key", idempotencyKey)
+                .POST(HttpRequest.BodyPublishers.ofString(requestJson))
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
     }
 }

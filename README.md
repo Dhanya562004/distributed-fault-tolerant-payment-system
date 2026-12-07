@@ -219,6 +219,20 @@ Measured with JaCoCo (`mvn test jacoco:report`):
 - **Total Suite Execution**: **262 tests passed, 0 failures, 0 errors, 0 skipped**.
 - **CI Enforcement**: The Maven build strictly binds `jacoco:check` to the `verify` phase (`mvn verify`). If any of the four core payment packages drops below 80% line or branch coverage, the build and CI pipeline immediately fail.
 
+### 6. Multi-Instance Shared-PostgreSQL Idempotency Test (Requires Docker)
+Validates cross-instance idempotency and double-entry ledger invariants over real HTTP when two independent application nodes share one PostgreSQL 16 database (`MultiInstanceIdempotencyPostgresTest`):
+
+```bash
+mvn test -Ppostgres-it -Dtest=MultiInstanceIdempotencyPostgresTest
+```
+
+- **Topology**: Starts one Testcontainers `postgres:16-alpine` container and boots two independent Spring Boot servlet instances on separate random ports (`server.port=0`) connected to that single database.
+- **Workload**: 50 concurrent threads synchronized via `CountDownLatch` fire 1,000 `POST /api/v1/payments` requests (split 500/500 across the two instances) sharing the same `X-Idempotency-Key`.
+- **Observed Results**:
+  - **1,000 Concurrent Burst**: **890** HTTP `201 Created` (`1` original `SUCCESS` + `889` cached `Idempotent-Replayed: true` responses with the same `paymentId`) and **110** HTTP `409 Conflict` (`IDEMPOTENCY_CONFLICT`) returned to callers racing while the initial transaction was still `IN_PROGRESS` (`0` unexpected statuses or mismatched payment IDs).
+  - **Post-Burst Sequential Replay**: Follow-up requests sent sequentially to **both** instances both returned HTTP `201` with the same `paymentId` (`isCachedIdempotentResponse=true`), proving the `409` responses were temporary in-flight contention rather than lost payments.
+  - **Database & Ledger State**: Exactly **1** `SUCCESS` charge row, **1** user balance deduction, **1** set of `PAYMENT` ledger entries (`1` debit, `1` credit), and `0` reconciliation mismatches (`BALANCED`).
+
 ---
 
 ## 🛡️ Safe Production Changes & Rollback Runbook
@@ -278,7 +292,8 @@ If a production incident, database performance bottleneck, or unforeseen ledger 
 - **In-Memory Partition Queues**: Worker queues are held in memory (`LinkedBlockingQueue`) inside a single JVM instance. If the application crashes, any payments waiting in the in-memory queue are lost (they remain in `PROCESSING` state in the database, with their idempotency key in `IN_PROGRESS` until the stuck-key recovery job marks them `FAILED`). Furthermore, per-user FIFO ordering is preserved only within a single application instance; multiple instances would race independently unless partitioned at an external message broker or database lock level.
 - **Synthetic Banking Rails**: Payment authorization calls are handled by an internal simulator (`GatewaySimulationServiceImpl`) with configurable latency and error rates, not live banking networks.
 - **Educational Scope**: This project is an architectural reference and demonstration. It is not PCI-DSS certified and should not be used to process real monetary transactions.
-- **Docker Dependency for Testcontainers**: The PostgreSQL integration tests require a running Docker daemon and cannot execute in environments without Docker.
+- **Docker Dependency for Testcontainers**: The PostgreSQL integration tests require a running Docker daemon and cannot execute in environments without Docker. When running locally against Docker Engine 29+ (`min-api-version: 1.40`), Testcontainers `1.20.4` requires either `api.version=1.44` (e.g., in `~/.docker-java.properties`) or lowering the Docker daemon `min-api-version` (configured in `.github/workflows/ci.yml`).
+- **Concurrent In-Flight Idempotency Returns 409**: Duplicate requests arriving across instances while the first request for an idempotency key is still `IN_PROGRESS` receive HTTP `409 Conflict` (`IDEMPOTENCY_CONFLICT`) rather than blocking until completion; subsequent retries after commit receive the cached `201` replay from any instance.
 - **Benchmark Scope**: The 1,000-request concurrency benchmark runs in-process at the service layer and does not measure HTTP server serialization or network latency.
 
 ---
